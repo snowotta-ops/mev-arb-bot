@@ -1,0 +1,1 @@
+// GasOracle удалён — газ теперь считается динамически в detector.rs и bundle.rs

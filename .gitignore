@@ -1,0 +1,29 @@
+# Секреты — НИКОГДА не коммитить
+.env
+.env.local
+*.pem
+*.key
+
+# Rust
+target/
+Cargo.lock
+
+# Foundry
+contracts/out/
+contracts/cache/
+contracts/broadcast/
+contracts/lib/
+
+# Логи и временные артефакты (объёмные, не код)
+*.log
+arblog_*.txt
+botlog*.txt
+
+# IDE
+.idea/
+.vscode/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db

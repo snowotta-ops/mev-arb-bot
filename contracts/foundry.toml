@@ -1,0 +1,10 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+
+[rpc_endpoints]
+base = "${RPC_HTTP_URL}"
+
+[etherscan]
+base = { key = "dummy", url = "https://api.basescan.org/api" }

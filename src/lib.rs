@@ -1,5 +1,7 @@
 pub mod config;
 pub mod aave;
+pub mod indexer;
+pub mod liquidation;
 pub mod rpc_rotator;
 pub mod streams;
 pub mod pricer;

@@ -19,6 +19,9 @@ contracts/lib/
 arblog_*.txt
 botlog*.txt
 
+# Состояние ликвидатора (персист индекса позиций — не код)
+liquidator_state*.json
+
 # IDE
 .idea/
 .vscode/

@@ -1,0 +1,19 @@
+[Unit]
+Description=Aave V3 Base Liquidation Daemon (paper-trading, read-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# ↓↓↓ ЗАМЕНИ путь на свой (та папка, где лежит арб-бот на VPS) ↓↓↓
+WorkingDirectory=/root/mev-arb-bot
+ExecStart=/root/mev-arb-bot/target/release/liq_daemon
+# .env читается автоматически из WorkingDirectory (через dotenvy) — EnvironmentFile НЕ нужен.
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=liq-daemon
+
+[Install]
+WantedBy=multi-user.target

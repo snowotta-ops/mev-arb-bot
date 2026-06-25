@@ -313,7 +313,11 @@ fn borrow_topic0() -> String {
 async fn eth_block_number(client: &reqwest::Client, http_rpc: &str) -> anyhow::Result<u64> {
     let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": [] });
     let resp: serde_json::Value = client.post(http_rpc).json(&body).send().await?.json().await?;
-    let h = resp["result"].as_str().ok_or_else(|| anyhow::anyhow!("eth_blockNumber: нет result"))?;
+    // Поверхностно показываем тело ошибки (например «API key disabled»), а не глухое «нет result».
+    if let Some(err) = resp.get("error") {
+        return Err(anyhow::anyhow!("eth_blockNumber RPC error: {}", err));
+    }
+    let h = resp["result"].as_str().ok_or_else(|| anyhow::anyhow!("eth_blockNumber: нет result ({})", resp))?;
     Ok(u64::from_str_radix(h.trim_start_matches("0x"), 16)?)
 }
 

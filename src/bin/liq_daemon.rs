@@ -1,25 +1,23 @@
 //! Ликвидационный DAEMON (Aave V3, Base) — ФАЗА 3c: непрерывный paper-trading наблюдатель.
 //!
-//! Вечный цикл (поллинг головы цепи, ~2-3с — ликвидации это гонка в СЕКУНДАХ, WS не нужен):
+//! Цикл (поллинг головы цепи, ~3с — ликвидации это гонка в СЕКУНДАХ, WS не нужен):
 //!   • forward-индексация новых Borrow + фоновый deep-backfill (бюджет на тик);
-//!   • двухуровневый рефреш HF: полный скан раз в N блоков строит «горячую» когорту
-//!     (HF<hot_band), которая рефрешится КАЖДЫЙ блок (дёшево);
-//!   • при HF<1 и долге ≥ порога → расчёт сделки; 🎯ЦЕЛЬ (нетто≥$20) логируется + Telegram-алерт;
-//!   • копит статистику (целей видено, уникальных, потенциальный нетто) → оценка hit-rate.
+//!   • ОГРАНИЧЕННЫЙ скан HF: rotating-sweep по индексу (чанк за тик) + «горячая» когорта
+//!     (ближайшие к HF=1), оба с жёстким лимитом вызовов на тик → RPC ровный, без залпов;
+//!   • при HF<1 и долге ≥ порога → расчёт сделки; 🎯ЦЕЛЬ (нетто≥$20) лог + Telegram;
+//!   • статистика (целей видено, уникальных, потенц. нетто) = оценка hit-rate.
 //!
-//! ОТКАЗОУСТОЙЧИВОСТЬ: список HTTP-RPC из .env (RPC_HTTP_URL, FLASHBLOCKS_RPC_URL,
-//! RPC_HTTP_URL_2/3); при сбое эндпойнта — ротация на следующий. Когда все мертвы —
-//! Telegram-алерт «RPC down», при восстановлении — «RPC up». Heartbeat идёт НЕЗАВИСИМО
-//! от RPC (по времени), чтобы тишина не путалась с падением.
+//! ВАЖНО (урок 2026-06-26): индекс может быть огромным (200k+). НЕЛЬЗЯ сканировать всех
+//! разом — getUserAccountData по 200k = тысячи RPC-вызовов залпом, free-RPC их режет и
+//! скан не доходит до конца → 0 целей. Поэтому работа на тик ОГРАНИЧЕНА (sweep+hot).
 //!
-//! Газ НЕ тратит, приватный ключ НЕ нужен. Рассчитан на БЕСПЛАТНЫЙ RPC.
+//! ОТКАЗОУСТОЙЧИВОСТЬ: список HTTP-RPC из .env; ротация при сбое; Telegram-алерт RPC down/up;
+//! heartbeat по времени (идёт даже при сбоях RPC). Газ НЕ тратит, ключ НЕ нужен.
 //!
-//! Запуск:  cargo run --bin liq_daemon
-//! Env:     RPC_HTTP_URL (обяз.) [+ FLASHBLOCKS_RPC_URL/RPC_HTTP_URL_2/3 для failover];
-//!          TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID (опц.);
-//!          LIQ_MIN_PROFIT_USD(20) LIQ_HOT_BAND(1.15) LIQ_FULL_SCAN_BLOCKS(60)
-//!          LIQ_DEEP_CALLS_PER_TICK(2) LIQ_EVAL_MIN_DEBT_USD(50) LIQ_ALERT_COOLDOWN_SECS(600)
-//!          LIQ_POLL_MS(2500) LIQ_WINDOW_BLOCKS(302400) LIQ_DEPLOY_BLOCK(2000000)
+//! Env: RPC_HTTP_URL(+FLASHBLOCKS_RPC_URL/RPC_HTTP_URL_2/3); TELEGRAM_*;
+//!      LIQ_MIN_PROFIT_USD(20) LIQ_HOT_BAND(1.04) LIQ_HOT_CAP(600) LIQ_SWEEP_PER_TICK(500)
+//!      LIQ_EVAL_MIN_DEBT_USD(50) LIQ_ALERT_COOLDOWN_SECS(600) LIQ_POLL_MS(3000)
+//!      LIQ_DEEP_CALLS_PER_TICK(2) LIQ_WINDOW_BLOCKS(302400) LIQ_DEPLOY_BLOCK(2000000)
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -48,29 +46,29 @@ async fn main() -> anyhow::Result<()> {
 
     dotenvy::dotenv().ok();
 
-    // ── Список HTTP-RPC для failover (дедуп, только http(s)) ─────────────
     let endpoints = build_endpoints();
     if endpoints.is_empty() {
         return Err(anyhow::anyhow!("нет HTTP RPC эндпойнтов в .env (RPC_HTTP_URL/FLASHBLOCKS_RPC_URL)"));
     }
 
-    let state_file       = env::var("LIQ_STATE_FILE").unwrap_or_else(|_| "liquidator_state.json".into());
-    let window_blocks    = env_u64("LIQ_WINDOW_BLOCKS", 302_400);
-    let deploy_floor     = env_u64("LIQ_DEPLOY_BLOCK", 2_000_000);
-    let full_scan_blocks = env_u64("LIQ_FULL_SCAN_BLOCKS", 60);
-    let deep_calls       = env_u64("LIQ_DEEP_CALLS_PER_TICK", 2) as usize;
-    let poll_ms          = env_u64("LIQ_POLL_MS", 2_500);
-    let min_profit       = env_f64("LIQ_MIN_PROFIT_USD", 20.0);
-    let hot_band         = env_f64("LIQ_HOT_BAND", 1.15);
-    let eval_min_debt    = env_f64("LIQ_EVAL_MIN_DEBT_USD", 50.0);
-    let alert_cooldown   = env_u64("LIQ_ALERT_COOLDOWN_SECS", 600);
+    let state_file     = env::var("LIQ_STATE_FILE").unwrap_or_else(|_| "liquidator_state.json".into());
+    let window_blocks  = env_u64("LIQ_WINDOW_BLOCKS", 302_400);
+    let deploy_floor   = env_u64("LIQ_DEPLOY_BLOCK", 2_000_000);
+    let deep_calls     = env_u64("LIQ_DEEP_CALLS_PER_TICK", 2) as usize;
+    let sweep_per_tick = env_u64("LIQ_SWEEP_PER_TICK", 500) as usize;
+    let hot_cap        = env_u64("LIQ_HOT_CAP", 600) as usize;
+    let poll_ms        = env_u64("LIQ_POLL_MS", 3_000);
+    let min_profit     = env_f64("LIQ_MIN_PROFIT_USD", 20.0);
+    let hot_band       = env_f64("LIQ_HOT_BAND", 1.04);
+    let eval_min_debt  = env_f64("LIQ_EVAL_MIN_DEBT_USD", 50.0);
+    let alert_cooldown = env_u64("LIQ_ALERT_COOLDOWN_SECS", 600);
 
     let params = LiqParams { min_net_profit_usd: min_profit, ..LiqParams::default() };
 
     info!("🩺 Ликвидационный DAEMON (Aave V3 / Base) — Фаза 3c (paper-trading)");
-    info!(rpc_count = endpoints.len(), first = %short(&endpoints[0]), "🔌 RPC эндпойнты (failover)");
+    info!(rpc_count = endpoints.len(), first = %short(&endpoints[0]),
+          sweep_per_tick, hot_cap, hot_band, "🔌 RPC + параметры скана");
 
-    // ── Telegram ─────────────────────────────────────────────────────────
     let tg: Option<TelegramBot> = match (env::var("TELEGRAM_BOT_TOKEN").ok(), env::var("TELEGRAM_CHAT_ID").ok()) {
         (Some(t), Some(c)) => {
             let bot = TelegramBot::new(t, c);
@@ -80,13 +78,13 @@ async fn main() -> anyhow::Result<()> {
         _ => { info!("Telegram отключён (нет TELEGRAM_BOT_TOKEN/CHAT_ID)"); None }
     };
 
-    // ── Состояние RPC-ротации ────────────────────────────────────────────
+    // ── RPC-ротация ──────────────────────────────────────────────────────
     let mut rpc_idx:   usize = 0;
-    let mut rpc_fail:  u32   = 0; // подряд на текущем эндпойнте
-    let mut rotations: u32   = 0; // переключений с последнего успеха
+    let mut rpc_fail:  u32   = 0;
+    let mut rotations: u32   = 0;
     let mut rpc_down:  bool  = false;
 
-    // ── Стартовые чтения (на первом живом эндпойнте) ─────────────────────
+    // ── Стартовые чтения на первом живом эндпойнте ───────────────────────
     let (addrs, reserves, infos) = loop {
         let http = &endpoints[rpc_idx];
         match bootstrap(http).await {
@@ -97,7 +95,6 @@ async fn main() -> anyhow::Result<()> {
                 rotations += 1;
                 if rotations >= endpoints.len() as u32 {
                     warn!("все RPC недоступны на старте — пауза 10с");
-                    if let Some(b) = &tg { b.send("⚠️ <b>Старт: все RPC недоступны</b> — ретраю").await; }
                     sleep(Duration::from_secs(10)).await;
                     rotations = 0;
                 }
@@ -111,37 +108,42 @@ async fn main() -> anyhow::Result<()> {
     let mut index = PositionIndex::load(state_file.into(), deploy_floor);
 
     info!(oracle = %addrs.oracle, reserves = reserves.len(), indexed = index.len(),
-          min_profit = format!("${:.0}", min_profit), hot_band, "▶️ Daemon запущен");
+          min_profit = format!("${:.0}", min_profit), "▶️ Daemon запущен");
 
     // ── Состояние цикла ──────────────────────────────────────────────────
     let mut last_block:   u64 = 0;
-    let mut full_scan_at: u64 = 0;
     let mut hot: Vec<Address> = Vec::new();
+    let mut all: Vec<Address> = Vec::new(); // снимок индекса для sweep (обновляется раз в проход)
+    let mut sweep_cursor: usize = 0;
+    let mut refresh_all = true;
     let mut last_seen:  HashMap<Address, Instant> = HashMap::new();
     let mut unique_targets: HashSet<Address> = HashSet::new();
     let mut targets_seen:  u64 = 0;
     let mut potential_net: f64 = 0.0;
     let started = Instant::now();
-    let mut last_heartbeat = Instant::now();
+    let mut last_heartbeat   = Instant::now();
+    let mut last_price_fetch = Instant::now();
     let mut ticks: u64 = 0;
 
     loop {
-        // ── Heartbeat: ПО ВРЕМЕНИ, независимо от RPC (тишина ≠ смерть) ──
+        // ── Heartbeat ПО ВРЕМЕНИ (независимо от RPC) ──
         if last_heartbeat.elapsed().as_secs() >= 1800 {
             last_heartbeat = Instant::now();
             let mins = started.elapsed().as_secs() / 60;
             let (bw, floor) = index.deep_progress();
             let status = if rpc_down { "⚠️ RPC DOWN" } else { "🟢 OK" };
-            info!(uptime_min = mins, ticks, indexed = index.len(), targets_seen,
-                  unique = unique_targets.len(), potential_net = format!("${:.2}", potential_net),
-                  rpc = status, "💓 Heartbeat");
+            info!(uptime_min = mins, ticks, indexed = index.len(), hot = hot.len(),
+                  sweep = format!("{}/{}", sweep_cursor, all.len()),
+                  targets_seen, unique = unique_targets.len(),
+                  potential_net = format!("${:.2}", potential_net), rpc = status, "💓 Heartbeat");
             if let Some(bot) = &tg {
                 let backfill = if bw <= floor { "✅".to_string() }
                     else { format!("{:.0}%", 100.0 * (last_block.max(bw) - bw) as f64 / (last_block.max(bw) - floor).max(1) as f64) };
                 bot.send(&format!(
-                    "💓 <b>Daemon жив</b> ({})\n⏱ Uptime: {} мин\n📚 Индекс: {} (backfill {})\n\
+                    "💓 <b>Daemon жив</b> ({})\n⏱ Uptime: {} мин\n📚 Индекс: {} (backfill {}, hot {})\n\
                      🎯 Целей: {} (уник. {})\n💵 Потенц. нетто: <b>${:.2}</b>",
-                    status, mins, index.len(), backfill, targets_seen, unique_targets.len(), potential_net
+                    status, mins, index.len(), backfill, hot.len(),
+                    targets_seen, unique_targets.len(), potential_net
                 )).await;
             }
         }
@@ -192,40 +194,50 @@ async fn main() -> anyhow::Result<()> {
             warn!("sync_forward: {}", e);
         }
         let _ = index.deep_index_step(&client, &http, deep_calls).await;
-        if ticks % 15 == 0 { let _ = index.save(); }
+        if ticks % 20 == 0 { let _ = index.save(); }
 
-        // ── Рефреш HF: полный скан раз в N блоков → горячая когорта ──
-        let do_full = head >= full_scan_at;
-        let cohort: Vec<Address> = if do_full {
-            full_scan_at = head + full_scan_blocks;
+        // ── Цены: рефреш по таймеру (раз в 60с) ──
+        if last_price_fetch.elapsed().as_secs() >= 60 {
+            last_price_fetch = Instant::now();
             if let Ok(p) = aave::fetch_asset_prices(&http, addrs.oracle, &reserves).await { prices = p; }
-            index.user_addresses()
-        } else {
-            hot.clone()
-        };
-        if cohort.is_empty() { sleep(Duration::from_millis(poll_ms)).await; continue; }
-
-        let data = match aave::batch_user_account_data(&http, &cohort).await {
-            Ok(d)  => d,
-            Err(e) => { warn!("batch HF: {}", e); continue; }
-        };
-
-        if do_full {
-            hot = data.iter()
-                .filter(|d| { let hf = d.hf(); hf.is_finite() && hf < hot_band })
-                .map(|d| d.user)
-                .collect();
-            let (bw, floor) = index.deep_progress();
-            info!(head, indexed = index.len(), scanned = cohort.len(), hot = hot.len(),
-                  deep_to = bw, deep_floor = floor, "🔄 Полный скан HF");
         }
+
+        // ── Снимок индекса для sweep (обновляем в начале каждого прохода) ──
+        if refresh_all || all.is_empty() {
+            all = index.user_addresses();
+            refresh_all = false;
+            if sweep_cursor >= all.len() { sweep_cursor = 0; }
+        }
+        if all.is_empty() { sleep(Duration::from_millis(poll_ms)).await; continue; }
+        let total = all.len();
+
+        // ── Набор на скан: чанк sweep + горячая когорта (дедуп, ОГРАНИЧЕНО) ──
+        let n   = sweep_per_tick.min(total);
+        let end = sweep_cursor + n;
+        let mut scan_set: Vec<Address> = (sweep_cursor..end).map(|i| all[i % total]).collect();
+        if end >= total { sweep_cursor = 0; refresh_all = true; } else { sweep_cursor = end; }
+
+        let mut seen: HashSet<Address> = scan_set.iter().copied().collect();
+        for &h in &hot { if seen.insert(h) { scan_set.push(h); } }
+
+        let data = match aave::batch_user_account_data(&http, &scan_set).await {
+            Ok(d)  => d,
+            Err(e) => { warn!(users = scan_set.len(), "batch HF: {}", e); continue; }
+        };
+
+        // ── Пересборка горячей когорты: ближайшие к HF=1 (с долгом), до cap ──
+        let mut near: Vec<(Address, f64)> = data.iter().filter_map(|d| {
+            let hf = d.hf();
+            if hf.is_finite() && hf < hot_band && !d.total_debt_base.is_zero() { Some((d.user, hf)) } else { None }
+        }).collect();
+        near.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        near.truncate(hot_cap);
+        hot = near.into_iter().map(|(a, _)| a).collect();
 
         // ── Оценка ликвидируемых (HF<1, долг ≥ порога) ──
         for d in data.iter().filter(|d| d.is_liquidatable()) {
             if d.debt_usd() < eval_min_debt { continue; }
-            if last_seen.get(&d.user).map_or(false, |t| t.elapsed().as_secs() < alert_cooldown) {
-                continue;
-            }
+            if last_seen.get(&d.user).map_or(false, |t| t.elapsed().as_secs() < alert_cooldown) { continue; }
             last_seen.insert(d.user, Instant::now());
 
             let ur = match aave::get_user_reserves(&http, addrs.data_provider, d.user, &reserves).await {
@@ -252,11 +264,18 @@ async fn main() -> anyhow::Result<()> {
                 )).await;
             }
         }
+
+        // ── Периодический статус скана (раз в ~120 тиков ≈ 6 мин) ──
+        if ticks % 120 == 0 {
+            info!(head, indexed = index.len(), hot = hot.len(),
+                  sweep = format!("{}/{}", sweep_cursor, total), scanned = scan_set.len(),
+                  liq = data.iter().filter(|d| d.is_liquidatable()).count(),
+                  "🔄 Скан HF (sweep+hot)");
+        }
     }
 }
 
-/// Стартовые read-only чтения (резолв адресов + резервы + их параметры). Возвращает ошибку,
-/// если RPC не отвечает — вызывающий перебирает эндпойнты.
+/// Стартовые read-only чтения (адреса + резервы + параметры). Err → вызывающий перебирает RPC.
 async fn bootstrap(http: &str) -> anyhow::Result<(aave::AaveAddresses, Vec<Address>, HashMap<Address, aave::ReserveInfo>)> {
     let addrs = aave::resolve_addresses(http).await?;
     if addrs.data_provider == Address::ZERO || addrs.oracle == Address::ZERO {
@@ -268,7 +287,7 @@ async fn bootstrap(http: &str) -> anyhow::Result<(aave::AaveAddresses, Vec<Addre
     Ok((addrs, reserves, infos))
 }
 
-/// Собирает список HTTP-RPC из .env (дедуп, только http(s)) для failover.
+/// Список HTTP-RPC из .env (дедуп, только http(s)) для failover.
 fn build_endpoints() -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
     for key in ["RPC_HTTP_URL", "FLASHBLOCKS_RPC_URL", "RPC_HTTP_URL_2", "RPC_HTTP_URL_3"] {

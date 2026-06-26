@@ -60,8 +60,13 @@ async fn main() -> anyhow::Result<()> {
     let poll_ms        = env_u64("LIQ_POLL_MS", 3_000);
     let min_profit     = env_f64("LIQ_MIN_PROFIT_USD", 20.0);
     let hot_band       = env_f64("LIQ_HOT_BAND", 1.04);
-    let eval_min_debt  = env_f64("LIQ_EVAL_MIN_DEBT_USD", 50.0);
+    // Порог долга: ниже него ликвидация не может дать нетто $20 даже при 10% бонусе и
+    // 100% close-factor → не трекаем (иначе пыль под HF=1 забивает hot и жрёт RPC).
+    let eval_min_debt  = env_f64("LIQ_EVAL_MIN_DEBT_USD", 200.0);
     let alert_cooldown = env_u64("LIQ_ALERT_COOLDOWN_SECS", 600);
+    // Потолок оценок (get_user_reserves) за тик — против всплеска RPC, если много
+    // ликвидируемых сразу. Остаток оценится на следующих тиках.
+    let max_evals_tick = env_u64("LIQ_MAX_EVALS_PER_TICK", 25) as usize;
 
     let params = LiqParams { min_net_profit_usd: min_profit, ..LiqParams::default() };
 
@@ -225,19 +230,24 @@ async fn main() -> anyhow::Result<()> {
             Err(e) => { warn!(users = scan_set.len(), "batch HF: {}", e); continue; }
         };
 
-        // ── Пересборка горячей когорты: ближайшие к HF=1 (с долгом), до cap ──
+        // ── Пересборка горячей когорты: ближайшие к HF=1 ЗНАЧИМОГО размера (≥ порога),
+        //    до cap. Фильтр по размеру критичен: иначе пыль под HF=1 (сотни брошенных
+        //    мини-позиций) вытесняет реальные крупные позиции на грани. ──
         let mut near: Vec<(Address, f64)> = data.iter().filter_map(|d| {
             let hf = d.hf();
-            if hf.is_finite() && hf < hot_band && !d.total_debt_base.is_zero() { Some((d.user, hf)) } else { None }
+            if hf.is_finite() && hf < hot_band && d.debt_usd() >= eval_min_debt { Some((d.user, hf)) } else { None }
         }).collect();
         near.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         near.truncate(hot_cap);
         hot = near.into_iter().map(|(a, _)| a).collect();
 
-        // ── Оценка ликвидируемых (HF<1, долг ≥ порога) ──
+        // ── Оценка ликвидируемых (HF<1, долг ≥ порога), с потолком на тик ──
+        let mut evals = 0usize;
         for d in data.iter().filter(|d| d.is_liquidatable()) {
             if d.debt_usd() < eval_min_debt { continue; }
             if last_seen.get(&d.user).map_or(false, |t| t.elapsed().as_secs() < alert_cooldown) { continue; }
+            if evals >= max_evals_tick { break; } // остаток — на следующих тиках
+            evals += 1;
             last_seen.insert(d.user, Instant::now());
 
             let ur = match aave::get_user_reserves(&http, addrs.data_provider, d.user, &reserves).await {

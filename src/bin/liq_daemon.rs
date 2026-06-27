@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::time::{Duration, Instant};
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, U256};
 use mev_arb_bot::indexer::PositionIndex;
 use mev_arb_bot::liquidation::LiqParams;
 use mev_arb_bot::telegram::TelegramBot;
@@ -59,7 +59,9 @@ async fn main() -> anyhow::Result<()> {
     let hot_cap        = env_u64("LIQ_HOT_CAP", 600) as usize;
     let poll_ms        = env_u64("LIQ_POLL_MS", 3_000);
     let min_profit     = env_f64("LIQ_MIN_PROFIT_USD", 20.0);
-    let hot_band       = env_f64("LIQ_HOT_BAND", 1.04);
+    // Полоса «горячих»: шире 1.04 — чтобы заранее держать позиции, которые на обновлении
+    // оракула могут разом упасть под 1. Инструмент live-трекинга покажет, достаточно ли.
+    let hot_band       = env_f64("LIQ_HOT_BAND", 1.08);
     // Порог долга: ниже него ликвидация не может дать нетто $20 даже при 10% бонусе и
     // 100% close-factor → не трекаем (иначе пыль под HF=1 забивает hot и жрёт RPC).
     let eval_min_debt  = env_f64("LIQ_EVAL_MIN_DEBT_USD", 200.0);
@@ -125,6 +127,13 @@ async fn main() -> anyhow::Result<()> {
     let mut unique_targets: HashSet<Address> = HashSet::new();
     let mut targets_seen:  u64 = 0;
     let mut potential_net: f64 = 0.0;
+    // Инструмент сверки с реальностью: сколько РЕАЛЬНЫХ ликвидаций случилось в сети и какое
+    // наше покрытие (знали позицию / держали в hot / успели пометить целью ДО ликвидации).
+    let mut last_liq_block: u64 = 0;
+    let mut real_liqs:    u64 = 0; // всего ликвидаций в сети (значимого размера) за наблюдение
+    let mut liqs_known:   u64 = 0; // из них были в нашем индексе
+    let mut liqs_staged:  u64 = 0; // из них были в hot (мы их «вели»)
+    let mut liqs_flagged: u64 = 0; // из них мы успели пометить целью до ликвидации
     let started = Instant::now();
     let mut last_heartbeat   = Instant::now();
     let mut last_price_fetch = Instant::now();
@@ -140,15 +149,19 @@ async fn main() -> anyhow::Result<()> {
             info!(uptime_min = mins, ticks, indexed = index.len(), hot = hot.len(),
                   sweep = format!("{}/{}", sweep_cursor, all.len()),
                   targets_seen, unique = unique_targets.len(),
-                  potential_net = format!("${:.2}", potential_net), rpc = status, "💓 Heartbeat");
+                  potential_net = format!("${:.2}", potential_net),
+                  real_liqs, known = liqs_known, staged = liqs_staged, flagged = liqs_flagged,
+                  rpc = status, "💓 Heartbeat");
             if let Some(bot) = &tg {
                 let backfill = if bw <= floor { "✅".to_string() }
                     else { format!("{:.0}%", 100.0 * (last_block.max(bw) - bw) as f64 / (last_block.max(bw) - floor).max(1) as f64) };
                 bot.send(&format!(
                     "💓 <b>Daemon жив</b> ({})\n⏱ Uptime: {} мин\n📚 Индекс: {} (backfill {}, hot {})\n\
-                     🎯 Целей: {} (уник. {})\n💵 Потенц. нетто: <b>${:.2}</b>",
+                     🎯 Целей: {} (уник. {}), потенц. <b>${:.2}</b>\n\
+                     💥 Реальных ликвидаций: {} | знали {} / в hot {} / видели целью {}",
                     status, mins, index.len(), backfill, hot.len(),
-                    targets_seen, unique_targets.len(), potential_net
+                    targets_seen, unique_targets.len(), potential_net,
+                    real_liqs, liqs_known, liqs_staged, liqs_flagged
                 )).await;
             }
         }
@@ -275,6 +288,34 @@ async fn main() -> anyhow::Result<()> {
             }
         }
 
+        // ── ИНСТРУМЕНТ: сверка с реальностью (live LiquidationCall) ──
+        // Для каждой реальной ликвидации в новых блоках логируем НАШЕ покрытие:
+        // знали ли позицию, держали ли в hot, успели ли пометить целью ДО ликвидации.
+        // Это отвечает на «0 целей — рынок тихий, или мы видим но медленные, или вне полосы».
+        if last_liq_block == 0 {
+            last_liq_block = head; // стартуем с текущей головы, историю не тянем
+        } else if head > last_liq_block {
+            if let Ok(liqs) = indexer::fetch_liquidations_range(&http, last_liq_block + 1, head).await {
+                for ev in &liqs {
+                    let dusd = liq_usd(ev.debt, ev.debt_to_cover_raw, &infos, &prices);
+                    if dusd < eval_min_debt { continue; } // мелочь нам не интересна
+                    real_liqs += 1;
+                    let known   = index.contains(&ev.user);
+                    let staged  = hot.contains(&ev.user);
+                    let flagged = last_seen.contains_key(&ev.user);
+                    if known   { liqs_known   += 1; }
+                    if staged  { liqs_staged  += 1; }
+                    if flagged { liqs_flagged += 1; }
+                    info!(
+                        "💥 Ликвидация долг {} ${:.0} → залог {} | знали={} в_hot={} видели_целью={} | by {} | {}",
+                        aave::token_symbol(ev.debt), dusd, aave::token_symbol(ev.collateral),
+                        known, staged, flagged, aave::token_symbol(ev.liquidator), ev.user
+                    );
+                }
+            }
+            last_liq_block = head;
+        }
+
         // ── Периодический статус скана (раз в ~120 тиков ≈ 6 мин) ──
         if ticks % 120 == 0 {
             info!(head, indexed = index.len(), hot = hot.len(),
@@ -307,6 +348,22 @@ fn build_endpoints() -> Vec<String> {
         }
     }
     v
+}
+
+/// USD-стоимость суммы токена (raw/10^dec × цена/1e8) для логов ликвидаций.
+fn liq_usd(
+    asset: Address, raw: U256,
+    infos: &HashMap<Address, aave::ReserveInfo>,
+    prices: &HashMap<Address, U256>,
+) -> f64 {
+    let dec   = infos.get(&asset).map(|i| i.decimals).unwrap_or(18);
+    let price = prices.get(&asset).copied().unwrap_or(U256::ZERO);
+    u256_f64(raw) / 10f64.powi(dec) * u256_f64(price) / 1e8
+}
+
+fn u256_f64(x: U256) -> f64 {
+    let max = U256::from(u128::MAX);
+    if x > max { f64::MAX } else { x.to::<u128>() as f64 }
 }
 
 /// Хост RPC без токена/пути — для безопасных логов.

@@ -112,6 +112,8 @@ impl PositionIndex {
     pub fn len(&self) -> usize { self.users.len() }
     pub fn is_empty(&self) -> bool { self.users.is_empty() }
     pub fn user_addresses(&self) -> Vec<Address> { self.users.iter().copied().collect() }
+    /// Знаем ли мы этого юзера (есть ли в индексе).
+    pub fn contains(&self, a: &Address) -> bool { self.users.contains(a) }
     /// (backward_cursor, deploy_floor) — прогресс deep-индексации.
     pub fn deep_progress(&self) -> (u64, u64) { (self.state.backward_cursor, self.state.deploy_floor) }
     pub fn deep_done(&self) -> bool { self.state.backward_cursor <= self.state.deploy_floor }
@@ -238,6 +240,18 @@ pub async fn fetch_liquidations(
         }
     }
     Ok(events)
+}
+
+/// Ликвидации (LiquidationCall) в диапазоне [from, to] — для инкрементального live-трекинга
+/// в daemon (диапазон маленький, один getLogs). При ошибке RPC возвращает Err.
+pub async fn fetch_liquidations_range(
+    http_rpc: &str, from: u64, to: u64,
+) -> anyhow::Result<Vec<LiquidationEvent>> {
+    if from > to { return Ok(vec![]); }
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).build()?;
+    let topic0 = format!("0x{}", hex::encode(LiquidationCall::SIGNATURE_HASH));
+    let logs = eth_get_logs(&client, http_rpc, AAVE_POOL, from, to, &topic0).await?;
+    Ok(logs.iter().filter_map(parse_liquidation).collect())
 }
 
 fn parse_liquidation(log: &serde_json::Value) -> Option<LiquidationEvent> {

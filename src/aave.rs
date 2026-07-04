@@ -457,7 +457,7 @@ pub async fn get_user_reserves(
 }
 
 /// Общий Multicall3.aggregate3 (allowFailure=true) → по результату на вызов (None = revert).
-async fn multicall(
+pub async fn multicall(
     client: &reqwest::Client, http_rpc: &str, calls: Vec<(Address, Vec<u8>)>,
 ) -> anyhow::Result<Vec<Option<Vec<u8>>>> {
     let mc: Address = MULTICALL3.parse()?;

@@ -204,6 +204,27 @@ pub async fn chain_head(http_rpc: &str) -> anyhow::Result<u64> {
     eth_block_number(&client, http_rpc).await
 }
 
+/// Универсальный getLogs [from,to] с опциональным фильтром адреса и одним topic0.
+/// Для разведки других протоколов (Morpho/Moonwell) с их событиями ликвидаций.
+pub async fn fetch_logs_range(
+    http_rpc: &str, address: Option<&str>, topic0: &str, from: u64, to: u64,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    if from > to { return Ok(vec![]); }
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(25)).build()?;
+    let mut filter = serde_json::json!({
+        "fromBlock": format!("0x{:x}", from),
+        "toBlock":   format!("0x{:x}", to),
+        "topics":    [topic0]
+    });
+    if let Some(a) = address { filter["address"] = serde_json::json!(a); }
+    let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "eth_getLogs", "params": [filter] });
+    let resp: serde_json::Value = client.post(http_rpc).json(&body).send().await?.json().await?;
+    if let Some(err) = resp.get("error") {
+        return Err(anyhow::anyhow!("getLogs error: {}", err));
+    }
+    Ok(resp["result"].as_array().cloned().unwrap_or_default())
+}
+
 /// Сканирует историю состоявшихся ликвидаций (LiquidationCall) за последние `lookback_blocks`.
 /// Read-only: отвечает на вопрос «есть ли на Base реальные ликвидации, как часто и какого размера».
 pub async fn fetch_liquidations(

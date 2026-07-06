@@ -40,7 +40,8 @@ async fn main() -> anyhow::Result<()> {
     let endpoints = build_endpoints();
     if endpoints.is_empty() { return Err(anyhow::anyhow!("нет HTTP RPC в .env")); }
 
-    let window_days = env_u64("MORPHO_WINDOW_DAYS", 7);
+    // 30 дней: ликвидируются часто СТАРЫЕ заёмщики — 7-дневное окно их не знало (фикс 2026-07-06).
+    let window_days = env_u64("MORPHO_WINDOW_DAYS", 30);
     let sweep_n     = env_u64("MORPHO_SWEEP", 300) as usize;
     let hot_cap     = env_u64("MORPHO_HOT_CAP", 500) as usize;
     let poll_ms     = env_u64("MORPHO_POLL_MS", 3_000);
@@ -88,6 +89,8 @@ async fn main() -> anyhow::Result<()> {
     let mut refresh_all = true;
     let mut hot: Vec<(B256, Address)> = Vec::new();
     let mut real_liqs = 0u64; let mut cov_known = 0u64; let mut cov_staged = 0u64;
+    let mut liqs_sized = 0u64;    // оценены в USD и ≥ min_debt (наш целевой размер)
+    let mut liqs_unpriced = 0u64; // экзотика: loan-токен вне AaveOracle / рынок вне params
     let mut per_market: HashMap<B256, (u64, u64)> = HashMap::new(); // (liqs, staged)
     let started = Instant::now();
     let mut last_hb = Instant::now();
@@ -100,7 +103,8 @@ async fn main() -> anyhow::Result<()> {
             let mins = started.elapsed().as_secs() / 60;
             let status = if rpc_down { "⚠️ RPC DOWN" } else { "🟢 OK" };
             info!(uptime_min = mins, ticks, positions = known.len(), hot = hot.len(),
-                  real_liqs, known = cov_known, staged = cov_staged, rpc = status, "💓 Heartbeat");
+                  real_liqs, sized = liqs_sized, unpriced = liqs_unpriced,
+                  known = cov_known, staged = cov_staged, rpc = status, "💓 Heartbeat");
             // Топ-рынки по ликвидациям + наше покрытие
             let mut mk: Vec<(B256, (u64, u64))> = per_market.iter().map(|(k, v)| (*k, *v)).collect();
             mk.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
@@ -114,8 +118,10 @@ async fn main() -> anyhow::Result<()> {
             if let Some(b) = &tg {
                 b.send(&format!(
                     "💓 <b>Morpho daemon</b> ({})\n⏱ {} мин | позиций {} | hot {}\n\
-                     💥 Ликвидаций видено: {} | знали {} / держали в hot {}\n<b>Топ-рынки:</b>{}",
-                    status, mins, known.len(), hot.len(), real_liqs, cov_known, cov_staged, lines
+                     💥 Ликвидаций: {} (наш размер {}, экзотика {})\n\
+                     👁 Знали {} / держали в hot {}\n<b>Топ-рынки:</b>{}",
+                    status, mins, known.len(), hot.len(),
+                    real_liqs, liqs_sized, liqs_unpriced, cov_known, cov_staged, lines
                 )).await;
             }
         }
@@ -187,10 +193,13 @@ async fn main() -> anyhow::Result<()> {
         if head > last_liq_block {
             if let Ok(liqs) = morpho::scan_liquidations(&http, last_liq_block + 1, head).await {
                 for lq in &liqs {
-                    // размер в USD (если знаем loan-токен рынка)
-                    let dusd = params.get(&lq.id).map(|p| morpho::u256_f64(lq.repaid) / 10f64.powi(p.loan_dec) * p.loan_usd).unwrap_or(0.0);
-                    if dusd < min_debt { continue; } // мелочь мимо
+                    // ФИКС 2026-07-06: считаем ВСЕ события (ground truth), ДО фильтров.
+                    // Раньше `if dusd < min_debt { continue }` стоял первым — экзотические
+                    // рынки (loan вне AaveOracle → dusd=0) молча выпадали: real_liqs=0
+                    // при 16 реальных событиях/день.
                     real_liqs += 1;
+                    let dusd = params.get(&lq.id).map(|p| morpho::u256_f64(lq.repaid) / 10f64.powi(p.loan_dec) * p.loan_usd).unwrap_or(0.0);
+                    if dusd <= 0.0 { liqs_unpriced += 1; } else if dusd >= min_debt { liqs_sized += 1; }
                     let key = (lq.id, lq.borrower);
                     let kn = known.contains(&key);
                     let st = hot_set.contains(&key);

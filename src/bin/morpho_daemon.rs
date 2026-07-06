@@ -181,8 +181,13 @@ async fn main() -> anyhow::Result<()> {
             let (p, d) = match (params.get(id), dyn_.get(id)) { (Some(p), Some(d)) => (p, d), _ => continue };
             let hf = morpho::compute_hf(*bs, *coll, p, d);
             if !hf.is_finite() { continue; }
+            // ФИКС 2026-07-06: экзотические рынки (loan вне AaveOracle → loan_usd=0) держим
+            // в hot ПО HF — USD-фильтр к ним НЕ применяем, иначе теряем наименее контестную
+            // нишу (именно там шли ликвидации в затишье). HF от USD-цены не зависит.
+            let priced = p.loan_usd > 0.0;
             let debt_usd = morpho::borrowed_raw(*bs, d) / 10f64.powi(p.loan_dec) * p.loan_usd;
-            if hf < hot_band && debt_usd >= min_debt { near.push(((*id, *user), hf)); }
+            let size_ok = !priced || debt_usd >= min_debt;
+            if hf < hot_band && size_ok { near.push(((*id, *user), hf)); }
         }
         near.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         near.truncate(hot_cap);

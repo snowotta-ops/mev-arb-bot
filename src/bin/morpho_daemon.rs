@@ -47,6 +47,8 @@ async fn main() -> anyhow::Result<()> {
     let poll_ms     = env_u64("MORPHO_POLL_MS", 3_000);
     let hot_band    = env_f64("MORPHO_HOT_BAND", 1.05);
     let min_debt    = env_f64("MORPHO_MIN_DEBT", 100.0);
+    // Окно «недавно держали в hot»: позиция могла быть near-risk за миг до ликвидации.
+    let staged_window = env_u64("MORPHO_STAGED_WINDOW_SECS", 3600);
 
     info!("🏗️ Morpho paper-daemon (Стадия 1.5) — покрытие ликвидаций по рынкам");
     info!(rpc = endpoints.len(), sweep_n, hot_cap, hot_band, min_debt, "параметры");
@@ -88,6 +90,9 @@ async fn main() -> anyhow::Result<()> {
     let mut sweep_cursor = 0usize;
     let mut refresh_all = true;
     let mut hot: Vec<(B256, Address)> = Vec::new();
+    // Журнал «когда позиция была в hot» — для корректного staged (событие Liquidate
+    // приходит уже ПОСЛЕ ликвидации, текущий hot её не содержит; смотрим недавнее прошлое).
+    let mut seen_hot: HashMap<(B256, Address), Instant> = HashMap::new();
     let mut real_liqs = 0u64; let mut cov_known = 0u64; let mut cov_staged = 0u64;
     let mut liqs_sized = 0u64;    // оценены в USD и ≥ min_debt (наш целевой размер)
     let mut liqs_unpriced = 0u64; // экзотика: loan-токен вне AaveOracle / рынок вне params
@@ -192,7 +197,11 @@ async fn main() -> anyhow::Result<()> {
         near.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         near.truncate(hot_cap);
         hot = near.into_iter().map(|(p, _)| p).collect();
-        let hot_set: HashSet<(B256, Address)> = hot.iter().copied().collect();
+        // Запоминаем момент, когда позиция была near-risk (для staged в недавнем прошлом).
+        let now = Instant::now();
+        for &h in &hot { seen_hot.insert(h, now); }
+        // Периодически чистим протухшие записи (за пределами окна).
+        if ticks % 200 == 0 { seen_hot.retain(|_, t| t.elapsed().as_secs() < staged_window); }
 
         // ── ИНСТРУМЕНТ: покрытие реальных ликвидаций (по рынкам) ──
         if head > last_liq_block {
@@ -207,7 +216,9 @@ async fn main() -> anyhow::Result<()> {
                     if dusd <= 0.0 { liqs_unpriced += 1; } else if dusd >= min_debt { liqs_sized += 1; }
                     let key = (lq.id, lq.borrower);
                     let kn = known.contains(&key);
-                    let st = hot_set.contains(&key);
+                    // staged = держали в hot В НЕДАВНЕМ ПРОШЛОМ (за миг до ликвидации),
+                    // а не сейчас (сейчас позиция уже погашена и «здорова»).
+                    let st = seen_hot.get(&key).map_or(false, |t| t.elapsed().as_secs() < staged_window);
                     if kn { cov_known += 1; }
                     if st { cov_staged += 1; }
                     let e = per_market.entry(lq.id).or_insert((0, 0));

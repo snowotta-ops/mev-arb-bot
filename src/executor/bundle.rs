@@ -21,9 +21,15 @@ use tracing::{info, warn, error};
 const BALANCER_VAULT: Address = address!("BA12222222228d8Ba445958a75a0704d566BF2C8");
 /// TTL кэша баланса Vault: баланс меняется медленно, 60с достаточно. Промах = один доп. eth_call ~30мс.
 const VAULT_CACHE_TTL_SECS: u64 = 60;
+/// TTL кэша баланса кошелька: меняется только при наших отправках, 20с ок. Убирает round-trip из hot-path.
+const EOA_BALANCE_TTL_SECS: u64 = 20;
 /// source-флаг для контракта.
 const SRC_BALANCER: u8 = 0; // 0% fee
 const SRC_AAVE:     u8 = 1; // 0.05% fee, fallback
+/// Прямой ингресс секвенсера Base — сабмит без хопа стороннего RPC (быстрее на пару мс,
+/// даём треугольнику чуть больше шансов заландиться). При сбое — фоллбэк на http_provider
+/// (Ankr). Сабмит редкий (только реальные отправки) → base.org не зарейтлимитит.
+const BASE_SEQUENCER_URL: &str = "https://mainnet.base.org";
 
 sol! {
     function rescueERC20(address token, uint256 amount) external;
@@ -63,6 +69,9 @@ pub struct BundleExecutor {
     merkle_rpc_url:   Option<String>,
     /// Кэш баланса Balancer Vault по токену (для роутинга Balancer↔Aave). TTL = VAULT_CACHE_TTL_SECS.
     vault_balance_cache: Mutex<HashMap<Address, (U256, Instant)>>,
+    /// Кэш баланса кошелька бота (ETH на газ). Убирает round-trip get_balance из горячего пути:
+    /// pre-flight-проверка баланса читалась на КАЖДОЙ попытке. TTL = EOA_BALANCE_TTL_SECS.
+    eoa_balance_cache: Mutex<Option<(U256, Instant)>>,
 }
 
 impl BundleExecutor {
@@ -116,7 +125,27 @@ impl BundleExecutor {
             mev_blocker_url,
             merkle_rpc_url,
             vault_balance_cache: Mutex::new(HashMap::new()),
+            eoa_balance_cache:   Mutex::new(None),
         })
+    }
+
+    /// Баланс кошелька бота (ETH) с кэшем TTL. Убирает round-trip из горячего пути —
+    /// pre-flight-проверка читала баланс на КАЖДОЙ попытке. На промахе — 1 запрос ~30мс.
+    /// Баланс меняется только когда МЫ отправляем tx, так что 20с-кэш безопасен.
+    async fn cached_eoa_balance(&self) -> Option<U256> {
+        {
+            let c = self.eoa_balance_cache.lock().unwrap();
+            if let Some((bal, t)) = *c {
+                if t.elapsed().as_secs() < EOA_BALANCE_TTL_SECS { return Some(bal); }
+            }
+        }
+        match self.http_provider.get_balance(self.signer_address).await {
+            Ok(bal) => {
+                *self.eoa_balance_cache.lock().unwrap() = Some((bal, Instant::now()));
+                Some(bal)
+            }
+            Err(e) => { warn!("Balance check failed (continuing): {}", e); None }
+        }
     }
 
     /// Выбирает источник флеш-займа под конкретную сделку.
@@ -369,12 +398,20 @@ impl BundleExecutor {
         //   • ПОЛ 30% прибыли  — не underbid'им, даже если рыночная оценка занижена/нулевая;
         //   • ПОТОЛОК 75% прибыли — никогда не уходим в минус, как бы рынок ни перегрелся.
         // eth_call-симуляция ниже защищает от реверта → высокий бид безопасен.
+        //
+        // Флор/потолок зависят от ТИПА арба (2026-07-05):
+        //   Direct   30%/75% — контестные мажоры, там аукцион и надо бидовать агрессивно;
+        //   Triangle 15%/60% — менее контестные, агрессивный бид = переплата, а главное —
+        //   ДОРОГИЕ ФЕЙЛЫ: при флоре 30% неудачный триангл сжигал $7-12 (3-4 попытки на $30
+        //   бюджета). При 15% фейл ~$2-3 → 8-12 попыток → втрое больше шансов на успех.
         const BID_MARKET_BUMP_PCT: u128 = 125;  // бьём p90 рынка на +25%
-        const BID_FLOOR_FRACTION:  f64  = 0.30; // нижняя граница: 30% прибыли
-        const BID_CEIL_FRACTION:   f64  = 0.75; // верхняя граница: 75% прибыли
         const MAX_PRIORITY_FEE: u128 = 50_000_000_000; // 50 gwei — жёсткий потолок против абсурда
         const MIN_PRIORITY_FEE: u128 =      1_000_000; // 0.001 gwei
 
+        let (bid_floor_fraction, bid_ceil_fraction): (f64, f64) = match &arb.route {
+            ArbRoute::Direct { .. }   => (0.30, 0.75),
+            ArbRoute::Triangle { .. } => (0.15, 0.60),
+        };
         let actual_gas_est: u64 = match &arb.route {
             ArbRoute::Direct { .. }   => 200_000, // реальное потребление по данным FlashArb
             ArbRoute::Triangle { .. } => 280_000,
@@ -386,8 +423,8 @@ impl BundleExecutor {
         let frac_to_wei_per_gas = |frac: f64| -> u128 {
             ((scaled_profit_usd * frac / eth_price * 1e18) / actual_gas_est as f64) as u128
         };
-        let floor_bid = frac_to_wei_per_gas(BID_FLOOR_FRACTION); // ≥30% прибыли
-        let ceil_bid  = frac_to_wei_per_gas(BID_CEIL_FRACTION);  // ≤75% прибыли
+        let floor_bid = frac_to_wei_per_gas(bid_floor_fraction); // не underbid
+        let ceil_bid  = frac_to_wei_per_gas(bid_ceil_fraction);  // не в минус
         // Рыночный бид: p90 недавних блоков + наценка. 0 (нет данных) → упадём на floor.
         let market_bid = competitive_priority_wei.saturating_mul(BID_MARKET_BUMP_PCT) / 100;
 
@@ -416,24 +453,21 @@ impl BundleExecutor {
                 scaled_profit_usd, gas_cost_usd));
         }
 
-        // ── Pre-flight balance check ──────────────────────────────────
-        // Проверяем ПЕРЕД отправкой — если денег нет, сразу отдаём понятную ошибку.
-        // Без этой проверки бот делал десятки попыток в минуту с -32003 и тратил
-        // RPC-квоту, не успевая уйти в 30-минутную паузу.
-        match self.http_provider.get_balance(self.signer_address).await {
-            Ok(balance) => {
-                let gas_needed = U256::from(gas_limit) * U256::from(max_fee);
-                if balance < gas_needed {
-                    return Err(anyhow!(
-                        "insufficient funds for gas: have {} want {} ({}k gas × {:.3}gwei)",
-                        balance,
-                        gas_needed,
-                        gas_limit / 1000,
-                        max_fee as f64 / 1e9,
-                    ));
-                }
+        // ── Pre-flight balance check (кэшированный) ───────────────────
+        // Читаем баланс из КЭША (TTL 20с) — убираем round-trip из горячего пути.
+        // Если денег нет — сразу понятная ошибка (без неё нода сама отвергнет, но пусто
+        // тратит RPC). При недоступности баланса (None) — не блокируем, пусть попробует.
+        if let Some(balance) = self.cached_eoa_balance().await {
+            let gas_needed = U256::from(gas_limit) * U256::from(max_fee);
+            if balance < gas_needed {
+                return Err(anyhow!(
+                    "insufficient funds for gas: have {} want {} ({}k gas × {:.3}gwei)",
+                    balance,
+                    gas_needed,
+                    gas_limit / 1000,
+                    max_fee as f64 / 1e9,
+                ));
             }
-            Err(e) => warn!("Balance check failed (continuing): {}", e),
         }
 
         // ── loan_raw и min_profit ─────────────────────────────────────
@@ -493,49 +527,82 @@ impl BundleExecutor {
             }
         }
 
-        // ── Роутинг источника займа: Balancer (0% fee) → Aave (0.05%) ──────────────
-        // Сначала выбираем предпочтительный источник по балансу Balancer Vault.
+        // ── Роутинг источника + ПОДБОР РАЗМЕРА через eth_call (ground truth) ──────────
+        // Детектор систематически ПЕРЕОЦЕНИВАЕТ выход на концентрированных пулах (simulate_swap
+        // с константной L) → полноразмерный триангл ревертит «Insufficient for repay». Но
+        // МЕНЬШИЙ заём может быть реально прибыльным (меньше slippage). eth_call газа не стоит,
+        // а контракт гейтит profit >= minProfit(=газ) → любой ПРОШЕДШИЙ размер гарантированно
+        // прибылен сверх газа. Пробуем убывающие размеры и берём НАИБОЛЬШИЙ проходящий.
+        // Превращает «фантом → пропуск» в «нашли исполнимый размер → отправка».
         let preferred = self.decide_flash_source(flash_asset, loan_raw).await;
+        let base_loan_u128 = loan_raw.to::<u128>();
 
-        // calldata строим под конкретный source (отличается только первым байтом-флагом).
-        let build_calldata = |source: u8| executeArbitrageCall {
+        // calldata строим под конкретный (source, размер займа). Свопы (params) неизменны —
+        // контракт прогоняет любой amount через ту же цепочку пулов.
+        let build_calldata = |source: u8, loan: U256| executeArbitrageCall {
             source,
             token:     flash_asset,
-            amount:    loan_raw,
+            amount:    loan,
             params:    Bytes::from(params.clone()),
             minProfit: min_profit,
         }.abi_encode();
 
-        // ── eth_call СИМУЛЯЦИЯ перед отправкой (ГЛАВНАЯ защита от газа на ревертах) ──
-        // Прогоняем РЕАЛЬНЫЙ calldata (тот же flashLoan+свопы) через eth_call против `pending`.
-        // Если арб ревертнёт on-chain — eth_call ревертнёт ТУТ, бесплатно, газ не тратим.
-        // from = signer (authorizedCaller), иначе контракт ревертнёт onlyAuthorized.
-        let mut chosen_source = preferred;
-        let mut calldata      = build_calldata(preferred);
+        // От 100% размера детектора вниз. Наибольший проходящий eth_call — исполняем.
+        const SIZE_SCALES: &[f64] = &[1.0, 0.5, 0.25, 0.12, 0.05];
 
-        if let Err(e1) = self.sim_eth_call(&calldata).await {
-            // Если предпочли Balancer и он ревертнул — возможно, в Vault не хватило
-            // ликвидности (или динамика цены). Пробуем Aave (бездонный) ВТОРОЙ симуляцией.
-            // Доп. eth_call случается только в этом редком случае → латентность не страдает в норме.
-            if preferred == SRC_BALANCER {
-                let aave_cd = build_calldata(SRC_AAVE);
-                match self.sim_eth_call(&aave_cd).await {
-                    Ok(_) => {
-                        warn!(error = %e1, "🔁 Balancer sim ревертнул — переключаемся на Aave");
-                        chosen_source = SRC_AAVE;
-                        calldata      = aave_cd;
-                    }
-                    Err(e2) => {
-                        warn!(error = %e2, "🧪 eth_call sim ревертнул на ОБОИХ источниках — пропускаем (газ НЕ потрачен)");
-                        return Err(anyhow!("PRICES_MOVED: eth_call sim revert (both): {}", e2));
-                    }
-                }
-            } else {
-                warn!(error = %e1, "🧪 eth_call симуляция (Aave) ревертнула — пропускаем (газ НЕ потрачен)");
-                return Err(anyhow!("PRICES_MOVED: eth_call sim revert: {}", e1));
+        // Кандидаты (scale↓, loan, source, calldata). Balancer(0%) идёт ПЕРВЫМ на каждом
+        // размере → при равном размере предпочитается бесплатный источник.
+        let mut candidates: Vec<(f64, U256, u8, Vec<u8>)> = Vec::new();
+        for &scale in SIZE_SCALES {
+            let probe_loan = U256::from((base_loan_u128 as f64 * scale) as u128);
+            if probe_loan.is_zero() { continue; }
+            let srcs: &[u8] = if preferred == SRC_BALANCER { &[SRC_BALANCER, SRC_AAVE] } else { &[SRC_AAVE] };
+            for &src in srcs {
+                candidates.push((scale, probe_loan, src, build_calldata(src, probe_loan)));
             }
         }
+
+        // ВСЕ eth_call ПАРАЛЛЕЛЬНО (1 RTT вместо N последовательных): латентность пробы НЕ
+        // растёт с числом размеров — happy-path (полный размер проходит) стоит те же ~1 RTT,
+        // что и раньше. join_all сохраняет порядок → sim_results[i] ↔ candidates[i].
+        let sim_results = join_all(
+            candidates.iter().map(|(_, _, _, cd)| self.sim_eth_call(cd))
+        ).await;
+
+        let mut chosen_source = preferred;
+        let mut chosen_loan   = loan_raw;
+        let mut calldata: Vec<u8> = Vec::new();
+        let mut found = false;
+        let mut last_err = String::from("no sim");
+
+        // Кандидаты уже по убыванию размера → первый прошедший = наибольший исполнимый.
+        for (i, res) in sim_results.into_iter().enumerate() {
+            match res {
+                Ok(_) => {
+                    let (scale, loan, src, cd) = &candidates[i];
+                    chosen_source = *src;
+                    chosen_loan   = *loan;
+                    calldata      = cd.clone();
+                    found         = true;
+                    if *scale < 1.0 {
+                        info!(
+                            size = format!("{:.0}%", scale * 100.0),
+                            src  = if *src == SRC_BALANCER { "Balancer" } else { "Aave" },
+                            "🔍 Триангл ИСПОЛНИМ на уменьшенном размере (детектор переоценил полный)"
+                        );
+                    }
+                    break;
+                }
+                Err(e) => { last_err = e; }
+            }
+        }
+
+        if !found {
+            warn!(error = %last_err, "🧪 eth_call sim ревертнул на ВСЕХ размерах (100%→5%) — истинный фантом, пропускаем (газ НЕ потрачен)");
+            return Err(anyhow!("PRICES_MOVED: eth_call sim revert at all sizes: {}", last_err));
+        }
         let src_name = if chosen_source == SRC_BALANCER { "Balancer(0%)" } else { "Aave(0.05%)" };
+        let chosen_loan_eth = chosen_loan.to::<u128>() as f64 / asset_scale;
 
         // Nonce читаем БЕЗ инкремента (peek). Инкрементим ТОЛЬКО после успешного броадкаста
         // (FIX nonce-gap): если отправка провалится до броадкаста, nonce не «сгорит» и
@@ -544,8 +611,9 @@ impl BundleExecutor {
 
         info!(
             nonce          = nonce,
-            loan_eth       = arb.optimal_loan_eth,
-            profit_usd     = format!("${:.2}", arb.estimated_profit_usd),
+            loan_eth       = format!("{:.4}", chosen_loan_eth),
+            loan_detector  = format!("{:.4}", arb.optimal_loan_eth),
+            profit_usd_est = format!("${:.2}", arb.estimated_profit_usd),
             gas_limit,
             max_fee_gwei   = format!("{:.6}", max_fee as f64 / 1e9),
             priority_gwei  = format!("{:.4}", priority_fee as f64 / 1e9),
@@ -597,21 +665,32 @@ impl BundleExecutor {
             any_accepted = results.into_iter().any(|ok| ok);
         }
 
-        // Если private RPC недоступны или все отклонили — отправляем через HTTP (Alchemy).
-        // Используем persistent http_provider — без нового WS handshake (~100ms экономия).
-        // На Base sequencer (Coinbase) включает tx по priority fee, MEV-protection не нужен.
+        // Если private RPC не настроены/отклонили — шлём НАПРЯМУЮ в ингресс секвенсера Base.
+        // Минус сетевой хоп стороннего RPC (≈пара мс): ты → секвенсер, а не ты → Ankr → секвенсер.
+        // На Base один секвенсер (Coinbase) включает по priority fee — MEV-protection не нужен.
+        // НЕ инкрементим nonce, если broadcast не удался (FIX nonce-gap): tx не ушла → nonce цел.
         if !any_accepted {
-            info!("📡 Отправляем через Alchemy HTTP");
-            // НЕ инкрементим nonce, если отправка провалилась до броадкаста (FIX nonce-gap):
-            // tx не ушла в сеть → nonce не потрачен → следующая попытка переиспользует его.
-            self.http_provider.send_raw_transaction(&raw_bytes).await
-                .map_err(|e| anyhow!("HTTP send failed: {}", e))?;
+            match send_raw_tx_http(BASE_SEQUENCER_URL, &raw_hex).await {
+                Ok(h) => {
+                    info!(tx_hash = %h, "📡 Отправлено НАПРЯМУЮ в секвенсер Base (1 хоп)");
+                }
+                Err(e_seq) => {
+                    // base.org недоступен/режет — фоллбэк на http_provider (Ankr) ради надёжности.
+                    warn!(error = %e_seq, "Прямой сабмит в секвенсер не прошёл — фоллбэк на http RPC");
+                    self.http_provider.send_raw_transaction(&raw_bytes).await
+                        .map_err(|e| anyhow!("Both sequencer and http send failed: seq=[{}] http=[{}]", e_seq, e))?;
+                    info!("📡 Отправлено через http RPC (фоллбэк)");
+                }
+            }
         }
 
         // Броадкаст состоялся (private принял ИЛИ HTTP-send без ошибки) → nonce потрачен,
         // фиксируем инкремент. Даже если дальше будет revert/timeout — tx уже в сети с этим
         // nonce, и следующая обязана взять nonce+1.
         self.nonce_manager.increment();
+        // Баланс изменился (потрачен газ) → инвалидируем кэш, чтобы следующая попытка
+        // читала свежий баланс, а не устаревший «до отправки».
+        *self.eoa_balance_cache.lock().unwrap() = None;
 
         // ── Ожидаем подтверждение через HTTP polling ─────────────────
         // Не используем WS send для ожидания — это утечка в публичный мемпул

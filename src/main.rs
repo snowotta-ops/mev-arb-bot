@@ -241,8 +241,9 @@ async fn run(
     let flash_tokens = mev_arb_bot::aave::fetch_flash_tokens(&config.rpc_http_url).await;
     // min_diff_pct=0.15%: верхняя граница порога. Для ультранизких fee-пар
     // (стейблы/LST) детектор применяет более низкий порог по break-even (см. find_direct_arb).
-    let detector = ArbDetector::new(0.15, config.flashloan_fee_bps, flash_tokens, config.triangle_enabled);
+    let detector = ArbDetector::new(0.15, config.flashloan_fee_bps, flash_tokens, config.triangle_enabled, config.direct_arb_enabled);
     info!("🔺 Треугольный арб: {}", if config.triangle_enabled { "ВКЛЮЧЁН" } else { "выключен" });
+    info!("➡️  Прямой арб:      {}", if config.direct_arb_enabled { "ВКЛЮЧЁН" } else { "ВЫКЛЮЧЕН (газ резервируется под триангл)" });
 
     let gas_provider = ProviderBuilder::new()
         .on_http(rotator.http().parse()?);
@@ -268,10 +269,11 @@ async fn run(
     let mut total_profit_usd: f64 = 0.0; // сумма прибыли успешных арбов
     let mut executed_count:   u32 = 0;   // кол-во успешных исполнений
 
-    // Дневной лимит трат: $10 — хватит на ~3-4 on-chain реверта при 8 gwei газе.
-    // Счётчики total_gas_spent_usd и failed_tx_count живут снаружи run() и
-    // НЕ сбрасываются при рестарте.
-    const DAILY_SPEND_LIMIT_USD: f64 = 10.0;
+    // Дневной лимит ПОТЕРЬ: $40 (было $10). Для триангл-теста: кошелёк держит ~$30, и один
+    // триангл-реверт стоит ~$8-12. При лимите $10 бот вставал бы на паузу после ПЕРВОГО
+    // реверта — тест умирал бы, не набрав данных. $40 > $30 → естественный стоп это опустевший
+    // кошелёк (insufficient funds), а не лимит. Даёт несколько попыток для чёткого сигнала.
+    const DAILY_SPEND_LIMIT_USD: f64 = 40.0;
 
     // ── Основной цикл ─────────────────────────────────────────────
     loop {
@@ -496,17 +498,19 @@ async fn run(
                             if is_no_funds {
                                 // Добавляем пару в cooldown — не ломимся снова немедленно.
                                 sim_reject_cache.insert(pair_key, Instant::now());
-                                error!("💸 Кошелёк пуст — пауза 30 минут. Пополни ETH на {}",
+                                // Пауза 5 мин (было 30): триангли редки (~1/день), 30-мин сон
+                                // заставлял ПРОПУСКАТЬ следующий триангл. 5 мин — не спамим, но
+                                // не теряем целый час наблюдения при разовом скачке газа.
+                                error!("💸 Не хватило газа на этот арб — пауза 5 минут. Пополни ETH на {}",
                                     "0x9e2d4Db8A60317226df784259D12bCA9EB3474EB");
                                 if let Some(ref bot) = tg {
                                     bot.send(
-                                        "⛽ <b>Кошелёк пуст!</b>\n\
-                                         Нет ETH для газа — исполнение приостановлено на 30 мин.\n\
-                                         Пополни кошелёк: <code>0x9e2d4Db8A60317226df784259D12bCA9EB3474EB</code>\n\
-                                         Рекомендую: минимум 0.01 ETH (~$20)"
+                                        "⛽ <b>Не хватило газа на арб</b>\n\
+                                         Пауза 5 мин. Пополни кошелёк: <code>0x9e2d4Db8A60317226df784259D12bCA9EB3474EB</code>\n\
+                                         Рекомендую: 0.02-0.05 ETH запаса"
                                     ).await;
                                 }
-                                sleep(Duration::from_secs(1800)).await;
+                                sleep(Duration::from_secs(300)).await;
                                 // Сбрасываем накопившиеся в канале устаревшие апдейты цен.
                                 // Без этого после паузы бот мгновенно обработает буфер
                                 // и попытается исполнить те же арбы снова.
@@ -560,16 +564,16 @@ async fn run(
                                         spent  = format!("${:.2}", *daily_loss_usd),
                                         limit  = format!("${:.2}", DAILY_SPEND_LIMIT_USD),
                                         failed = *failed_tx_count,
-                                        "🛑 Дневной лимит ПОТЕРЬ — пауза 6 часов"
+                                        "🛑 Дневной лимит ПОТЕРЬ — пауза 1 час"
                                     );
                                     if let Some(ref bot) = tg {
                                         bot.send(&format!(
                                             "🛑 <b>Дневной лимит потерь ${:.2} исчерпан</b>\n\
-                                             Reverts: {}\nПауза: 6 часов",
+                                             Reverts: {}\nПауза: 1 час",
                                             DAILY_SPEND_LIMIT_USD, *failed_tx_count
                                         )).await;
                                     }
-                                    sleep(Duration::from_secs(21600)).await; // 6 часов без рестарта
+                                    sleep(Duration::from_secs(3600)).await; // 1 час (было 6) — не душим тест
                                     *daily_loss_usd    = 0.0;
                                     *loss_window_start = Instant::now();
                                     *failed_tx_count   = 0;

@@ -63,6 +63,11 @@ pub struct ArbDetector {
     pub min_diff_pct:      f64,
     pub flashloan_fee:     f64,
     pub triangle_enabled:  bool,
+    /// Прямой арб (env DIRECT_ARB_ENABLED). Можно ВЫКЛЮЧИТЬ, чтобы не жечь газ на
+    /// мажорах, которые гарантированно проигрываются по латентности, и зарезервировать
+    /// газ под треугольники (менее контестные). Доказано логом 2026-06-25: прямой арб
+    /// прошёл sim, ревертнул on-chain (−$7.35) и каннибализировал газ треугольника $26.
+    pub direct_enabled:    bool,
     /// Flash-loanable токены Aave V3 (адрес, decimals) — динамически из getReservesList.
     pub flash_tokens:      Vec<(Address, i32)>,
 }
@@ -73,15 +78,16 @@ impl ArbDetector {
         flashloan_fee_bps: u32,
         flash_tokens: Vec<(Address, i32)>,
         triangle_enabled: bool,
+        direct_enabled: bool,
     ) -> Self {
-        // Триангл-арб теперь управляется флагом из конфига (env TRIANGLE_ENABLED).
-        // Исторически был выключен из-за слива газа на фантомных ревертах — но этот
-        // риск снят eth_call-симуляцией в bundle.rs (реверт ловится бесплатно до отправки).
-        // Принципал защищён контрактом (balanceAfter >= totalDebt). Kill-switch: env=false.
+        // triangle_enabled / direct_enabled — флаги из конфига (env TRIANGLE_ENABLED /
+        // DIRECT_ARB_ENABLED). Прямой можно отключить, чтобы не жечь газ на проигрышных
+        // по латентности мажорах и зарезервировать газ под треугольники.
         Self {
             min_diff_pct,
             flashloan_fee: flashloan_fee_bps as f64 / 10_000.0,
             triangle_enabled,
+            direct_enabled,
             flash_tokens,
         }
     }
@@ -95,10 +101,12 @@ impl ArbDetector {
         let mut best: Option<ArbOpportunity> = None;
         let mut best_profit = 0.0f64;
 
-        if let Some(opp) = self.find_direct_arb(prices, gas_price_gwei) {
-            if opp.estimated_profit_usd > best_profit {
-                best_profit = opp.estimated_profit_usd;
-                best = Some(opp);
+        if self.direct_enabled {
+            if let Some(opp) = self.find_direct_arb(prices, gas_price_gwei) {
+                if opp.estimated_profit_usd > best_profit {
+                    best_profit = opp.estimated_profit_usd;
+                    best = Some(opp);
+                }
             }
         }
 
@@ -489,11 +497,11 @@ impl ArbDetector {
                     );
                     let profit_usd   = profit_eth * eth_price;
 
-                    // $15.00 minimum: triangle arb simulation overestimates profit because
-                    // simulate_swap haircut (2.5%/tick) compounds across 3 pools.
-                    // Real on-chain output is typically 30-50% less than simulated.
-                    // Only execute triangles with large enough spread to survive this gap.
-                    if profit_usd < 15.00 { continue; }
+                    // $10 minimum (было $15, снижено 2026-07-05 вместе с кэпом займа 5→3 ETH):
+                    // при меньшем займе прибыль просаживается, и $15 отфильтровал бы большинство
+                    // реальных треугольников. При триангл-биде (floor 15%) цена фейла ~$2-3 →
+                    // $10 это всё ещё 3-4× газа. Haircut 4%/тик уже консервирует оценку.
+                    if profit_usd < 10.00 { continue; }
 
                     if profit_usd > best_profit {
                         best_profit = profit_usd;
@@ -820,14 +828,17 @@ fn optimal_loan_triangle(
     if vr1_0 <= 0.0 || vr2_0 <= 0.0 || vr3_0 <= 0.0 {
         return 0.0;
     }
-    // Динамический лимит: 10% от глубины наименьшего пула, не более 5 ETH.
-    // 10% (не 20%) — три хопа дают втрое больше slippage чем два.
+    // Динамический лимит: 10% от глубины наименьшего пула, не более 3 ETH.
+    // Кэп 5→3 ETH (2026-07-05): логи показали loan="5.0000" РОВНО на кэпе снова и снова —
+    // та же подпись оверсайза, что у фантомных cbBTC-арбов (loan=10.0 на кэпе). Оптимизатор
+    // недооценивает slippage на большом размере → переразмер → «Insufficient for repay».
+    // Меньший заём = точнее симуляция = заметно выше шанс реального исполнения.
     let depth1 = pool_depth_eth(p1, vr1_0, vr1_1, eth_price);
     let depth2 = pool_depth_eth(p2, vr2_0, vr2_1, eth_price);
     let depth3 = pool_depth_eth(p3, vr3_0, vr3_1, eth_price);
     let search_max = (depth1.min(depth2).min(depth3) * 0.10)
         .max(0.001)
-        .min(5.0);
+        .min(3.0);
     let f = |x: f64| triangle_profit(x, p1, ta, tb, p2, tb2, tc, p3, tc2, ta2, flashloan_fee, gas_cost_eth);
     let optimal = golden_section(f, 0.001, search_max, 1e-4);
     if f(optimal) <= 0.0 { return 0.0; }

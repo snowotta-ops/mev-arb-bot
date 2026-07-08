@@ -22,6 +22,9 @@ pub struct Config {
     pub chain_id:          u64,
     /// Включён ли треугольный арб. env TRIANGLE_ENABLED (default true). Kill-switch: =false.
     pub triangle_enabled:  bool,
+    /// Включён ли ПРЯМОЙ арб. env DIRECT_ARB_ENABLED (default true). Поставь false, чтобы
+    /// не жечь газ на проигрышных по латентности мажорах и зарезервировать газ под триангл.
+    pub direct_arb_enabled: bool,
 }
 
 impl Config {
@@ -73,6 +76,18 @@ impl Config {
             // Треугольный арб включён по умолчанию; выключается TRIANGLE_ENABLED=false.
             // Принимаем "false"/"0"/"no" (без учёта регистра) как выключение.
             triangle_enabled: match env::var("TRIANGLE_ENABLED")
+                .unwrap_or_else(|_| "true".to_string())
+                .trim()
+                .to_lowercase()
+                .as_str()
+            {
+                "false" | "0" | "no" | "off" => false,
+                _ => true,
+            },
+
+            // Прямой арб включён по умолчанию; выключается DIRECT_ARB_ENABLED=false
+            // (режим «только треугольники» — резервирует газ под триангл).
+            direct_arb_enabled: match env::var("DIRECT_ARB_ENABLED")
                 .unwrap_or_else(|_| "true".to_string())
                 .trim()
                 .to_lowercase()
